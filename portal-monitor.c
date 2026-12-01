@@ -19,39 +19,9 @@ static char *capture_session;
 static dev_t capture_device;
 static ino_t capture_inode;
 static gboolean capture_socket_known;
-static GHashTable *physical_sizes;
 static _Thread_local gboolean opening_capture_socket;
 static _Thread_local GAsyncResult *finishing_capture_request;
 static const char *token_path(void) { return g_getenv("CRD_MONITOR_TOKEN_FILE"); }
-
-gboolean crd_monitor_get_physical_size(guint32 node, guint *width, guint *height) {
-    g_mutex_lock(&lock);
-    guint *size = physical_sizes ? g_hash_table_lookup(physical_sizes, GUINT_TO_POINTER(node)) : NULL;
-    if (size) { *width = size[0]; *height = size[1]; }
-    g_mutex_unlock(&lock);
-    return size != NULL;
-}
-
-static void remember_physical_sizes(GVariant *results) {
-    GVariant *streams = g_variant_lookup_value(results, "streams", G_VARIANT_TYPE("a(ua{sv})"));
-    if (!streams) return;
-    GVariantIter iter;
-    g_variant_iter_init(&iter, streams);
-    guint32 node; GVariant *properties;
-    while (g_variant_iter_next(&iter, "(u@a{sv})", &node, &properties)) {
-        gint width, height;
-        if (g_variant_lookup(properties, "size", "(ii)", &width, &height) && width > 0 && height > 0) {
-            guint *size = g_new(guint, 2); size[0] = width; size[1] = height;
-            g_mutex_lock(&lock);
-            if (!physical_sizes) physical_sizes = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
-            g_hash_table_replace(physical_sizes, GUINT_TO_POINTER(node), size);
-            g_mutex_unlock(&lock);
-            g_message("crd-monitor: physical monitor capture size registered as %ux%u", width, height);
-        }
-        g_variant_unref(properties);
-    }
-    g_variant_unref(streams);
-}
 
 /* A dup() of a PipeWire protocol socket is not an independent connection.
  * WebRTC opens one protocol context per monitor and again on reconnect. Give
@@ -231,7 +201,6 @@ static GDBusMessage *observe_response(GDBusConnection *connection,
     guint code; GVariant *results;
     g_variant_get(body, "(u@a{sv})", &code, &results);
     if (code == 0) {
-        remember_physical_sizes(results);
         const char *token = NULL;
         if (g_variant_lookup(results, "restore_token", "&s", &token)) save_token(token);
         else g_message("crd-monitor: session approved; portal returned no persistent token");
@@ -377,18 +346,8 @@ int main(void) {
     GDBusMessage *message = g_dbus_message_new_signal(start_path,"org.freedesktop.portal.Request","Response");
     g_variant_builder_init(&b,G_VARIANT_TYPE_VARDICT);
     g_variant_builder_add(&b,"{sv}","restore_token",g_variant_new_string("test-only-token"));
-    GVariantBuilder streams, properties;
-    g_variant_builder_init(&streams, G_VARIANT_TYPE("a(ua{sv})"));
-    g_variant_builder_init(&properties, G_VARIANT_TYPE_VARDICT);
-    g_variant_builder_add(&properties, "{sv}", "size", g_variant_new("(ii)", 1920, 1080));
-    g_variant_builder_add(&streams, "(ua{sv})", 42u, &properties);
-    g_variant_builder_add(&b, "{sv}", "streams", g_variant_builder_end(&streams));
     g_dbus_message_set_body(message,g_variant_new("(ua{sv})",0u,&b));
     observe_response(NULL,message,TRUE,NULL); g_object_unref(message);
-    guint width = 0, height = 0;
-    g_assert_true(crd_monitor_get_physical_size(42u, &width, &height));
-    g_assert_cmpuint(width, ==, 1920); g_assert_cmpuint(height, ==, 1080);
-    g_assert_false(crd_monitor_get_physical_size(43u, &width, &height));
     r=request("SelectDevices",rd,p); o=g_variant_get_child_value(r,1);
     const char *saved=NULL;
     g_assert(g_variant_lookup(o,"restore_token","&s",&saved));

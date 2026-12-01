@@ -17,7 +17,7 @@ This is an independent, experimental compatibility helper, not an official Googl
 - Preloads a small library **only in that process**. It changes the screen-source request from a virtual monitor to a physical monitor.
 - Exposes selected physical monitors as separate video streams, with normal monitor selection and input control in the CRD client.
 - Opens a fresh portal-authorized PipeWire connection for each capture context, avoiding shared-socket failures across monitors and reconnections.
-- Retains the physical capture dimensions when the client requests an arbitrary window size. **Resize desktop to fit** scales the displayed image; this helper does not change your physical monitors' resolutions.
+- Lets the compositor's actual capture size win when the client requests an arbitrary window size. **Resize desktop to fit** scales the displayed image; this helper does not change your physical monitors' resolutions.
 - Requests a persistent RemoteDesktop portal grant, stores the returned token privately, and rotates it when reused.
 - Keeps your existing Google registration, PIN and paired clients.
 - Adds a desktop application identity so KDE displays **Chrome Remote Desktop (Wayland)** instead of “Unknown application”.
@@ -91,7 +91,16 @@ CRD **157.0.8103.19**, and NVIDIA graphics, with two physical 1920×1080 display
 The connection fix adapts Google's `F_DUPFD_CLOEXEC` calls for the specific
 portal socket. Ordinary descriptor operations and other callers retain normal
 behavior. The size fix adapts Google's dynamically resolved `pw_stream_connect`
-and `pw_stream_update_params` calls using monitor dimensions from the portal.
+and `pw_stream_update_params` calls without storing per-stream state. In each
+video `EnumFormat` parameter, only a fixed requested size (for example a saved
+client-window size on reconnect) becomes a 1×1–16384×16384 range, keeping the
+request as the default; 16384 is WebRTC's maximum screen-cast dimension. The
+compositor then negotiates the stream's real buffer size, which can differ from
+the portal's logical monitor size under display scaling. Existing size ranges
+and choices, the negotiated format, frame rate, pixel formats and DMA-BUF
+modifiers, and non-video parameters are passed through unchanged. Sources larger
+than 16384 pixels in either dimension cannot be negotiated. The scaled-display
+case is covered by unit tests only, not by the manual tests above.
 Other PipeWire callers are not wrapped. The `dlsym` forwarding shim currently
 uses the x86-64 glibc symbol version; other architectures and libc implementations
 are deliberately rejected at build time.
@@ -111,8 +120,10 @@ The indicator belongs to KDE's desktop portal. Hiding an entry using Plasma's sy
 python3 run_checks.py
 ```
 
-Checks exercise request rewriting, multi-monitor selection, portal-provided
-dimensions, immutable video-format rewriting, isolation from unrelated D-Bus
+Checks exercise request rewriting, multi-monitor selection, stateless
+capture-size negotiation through the wrapped connect/update entry points
+(including a simulated native-4K producer), immutable and pass-through
+format parameters, isolation from unrelated D-Bus
 calls, malformed-message handling, private token storage and restoration, host
 selection, and installer failure behavior. Subprocess integration tests preload
 the built library and check `RTLD_NEXT`/`RTLD_DEFAULT` lookup scope, ordinary file
