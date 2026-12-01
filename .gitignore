@@ -4,5 +4,6 @@ __pycache__/
 portal-monitor-test
 settings.json
 portal-token
+host#*.json
 *.backup.json
 dist/

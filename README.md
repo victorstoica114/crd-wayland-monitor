@@ -2,6 +2,11 @@
 
 [Türkçe](README.tr.md)
 
+This fork builds on [Nyvrane/crd-wayland-monitor](https://github.com/Nyvrane/crd-wayland-monitor)
+(MIT, upstream commit `7601ac5`). It adds independent physical-monitor capture,
+reconnection fixes, and support for the client's **Resize desktop to fit** option.
+The upstream license and history are preserved.
+
 Use an existing Chrome Remote Desktop registration to share your **current KDE Plasma Wayland desktop**, instead of creating a separate desktop or routing the screen through RDP.
 
 This is an independent, experimental compatibility helper, not an official Google or KDE product. It is currently tested on one Arch-derived KDE Plasma Wayland installation with CRD **157.0.8103.19**. It is not a general promise of compatibility with every Arch desktop or future host release.
@@ -10,6 +15,9 @@ This is an independent, experimental compatibility helper, not an official Googl
 
 - Runs Google's unmodified persistent host binary inside your logged-in Wayland session.
 - Preloads a small library **only in that process**. It changes the screen-source request from a virtual monitor to a physical monitor.
+- Exposes selected physical monitors as separate video streams, with normal monitor selection and input control in the CRD client.
+- Opens a fresh portal-authorized PipeWire connection for each capture context, avoiding shared-socket failures across monitors and reconnections.
+- Retains the physical capture dimensions when the client requests an arbitrary window size. **Resize desktop to fit** scales the displayed image; this helper does not change your physical monitors' resolutions.
 - Requests a persistent RemoteDesktop portal grant, stores the returned token privately, and rotates it when reused.
 - Keeps your existing Google registration, PIN and paired clients.
 - Adds a desktop application identity so KDE displays **Chrome Remote Desktop (Wayland)** instead of “Unknown application”.
@@ -18,13 +26,16 @@ This is an independent, experimental compatibility helper, not an official Googl
 
 ## Requirements
 
-- Arch Linux or a derivative, KDE Plasma on Wayland.
+- Arch Linux or a derivative on **x86-64 with glibc**, KDE Plasma on Wayland.
 - A working `xdg-desktop-portal` / KDE backend with RemoteDesktop interface version 2, PipeWire and EIS support.
 - The `chrome-remote-desktop` host installed separately and already registered to your Google account.
-- `python`, `base-devel`, `glib2`, and `pkgconf`. To install build requirements using your normal package-management workflow:
+- `python`, `base-devel`, `glib2`, `pkgconf`, and PipeWire development headers (`pipewire` on Arch).
+- A C compiler supporting `[[gnu::musttail]]`, tested with GCC 16.2.1. This attribute is required to preserve dynamic-symbol lookup scope; unsupported compilers fail the build before the installer touches any services.
+
+To install build requirements using your normal package-management workflow:
 
 ```sh
-sudo pacman -S --needed base-devel glib2 python pkgconf
+sudo pacman -S --needed base-devel glib2 python pkgconf pipewire
 ```
 
 Google binaries and your registration credentials are not included. For first-time registration use [Google's setup page](https://remotedesktop.google.com/headless), then return to this installer. Registration and the first screen-sharing approval require user interaction.
@@ -39,7 +50,7 @@ sh install.sh
 
 Run as your desktop user, **not with sudo**. The installer compiles the helper locally and installs a per-user service. If a separate CRD system service is enabled, it disables/stops it using your system's normal authorization prompt; it records its earlier state for rollback.
 
-Approve the screen-sharing dialog once, choosing the physical display you want. The portal's remembered permission is reused at future starts. Existing grants made under “Unknown application” may need approval once more after the new application identity is installed. If you revoke permission or a display becomes unavailable, the portal can request approval again.
+Approve the screen-sharing dialog once, choosing the physical displays you want to share. For a multi-monitor desktop, select each display separately rather than a combined-workspace source. The portal's remembered permission is reused at future starts. Existing grants made under “Unknown application” may need approval once more after the new application identity is installed. If you revoke permission or a display becomes unavailable, the portal can request approval again.
 
 Then connect to your existing device entry at [Chrome Remote Desktop](https://remotedesktop.google.com/access), including from your phone. Standard Google/PIN authentication still applies.
 
@@ -58,7 +69,7 @@ sh install.sh --status
 journalctl --user -u app-local.crd.WaylandMonitor.service -n 60 --no-pager
 ```
 
-Successful startup includes `selecting the existing physical monitor`, `Portal remote desktop session initialization succeeded`, and on subsequent starts `restoring saved portal permission`.
+Successful startup includes `selecting physical monitors as separate video streams`, `Portal remote desktop session initialization succeeded`, and on subsequent starts `restoring saved portal permission`. During capture, `opened a fresh portal PipeWire connection for video capture` confirms the independent connection path is active.
 
 ```sh
 sh install.sh --uninstall --restore-previous
@@ -67,6 +78,28 @@ sh install.sh --uninstall --restore-previous
 This removes the user service and desktop entry, and restores the previous system-service state if requested. The helper library and private state are retained for recovery; Google account registration is unchanged.
 
 Your state is stored under `$XDG_STATE_HOME/crd-wayland-monitor` (normally `~/.local/state/crd-wayland-monitor`) with private permissions. **Never publish this directory, `settings.json`, any host JSON, or portal tokens.** The source repository does not need any of these files.
+
+## Tested behavior and implementation limits
+
+Manually tested on Manjaro x86-64, Plasma/KWin **6.8.2**, PipeWire **1.6.11**,
+CRD **157.0.8103.19**, and NVIDIA graphics, with two physical 1920×1080 displays:
+
+- Separate monitor selection, live video, mouse input and keyboard input.
+- Disconnecting and reconnecting to the same registered host.
+- Client-window resizing and reconnecting with **Resize desktop to fit** enabled.
+
+The connection fix adapts Google's `F_DUPFD_CLOEXEC` calls for the specific
+portal socket. Ordinary descriptor operations and other callers retain normal
+behavior. The size fix adapts Google's dynamically resolved `pw_stream_connect`
+and `pw_stream_update_params` calls using monitor dimensions from the portal.
+Other PipeWire callers are not wrapped. The `dlsym` forwarding shim currently
+uses the x86-64 glibc symbol version; other architectures and libc implementations
+are deliberately rejected at build time.
+
+This remains a compatibility workaround for one tested CRD version. Other monitor
+layouts, fractional scaling, hotplug, lock-screen access and a full reboot have
+not been validated by these tests. The helper still requires an existing local
+Wayland session.
 
 ## Sharing indicator
 
@@ -78,7 +111,13 @@ The indicator belongs to KDE's desktop portal. Hiding an entry using Plasma's sy
 python3 run_checks.py
 ```
 
-Checks exercise request rewriting, isolation from unrelated D-Bus calls, malformed-message handling, private token storage and rotation, host selection, and installer failure behavior without changing your live services.
+Checks exercise request rewriting, multi-monitor selection, portal-provided
+dimensions, immutable video-format rewriting, isolation from unrelated D-Bus
+calls, malformed-message handling, private token storage and restoration, host
+selection, and installer failure behavior. Subprocess integration tests preload
+the built library and check `RTLD_NEXT`/`RTLD_DEFAULT` lookup scope, ordinary file
+descriptor operations, and unmodified PipeWire lookups outside Google's host.
+The suite does not connect to your real portal or change live services.
 
 The helper relies on Google's GLib D-Bus implementation. A future CRD update can change that implementation; check logs and reconnect after upgrades. If injection no longer applies, do not assume that an online device entry means the desired physical monitor is captured.
 
@@ -87,7 +126,8 @@ The helper relies on Google's GLib D-Bus implementation. A future CRD update can
 - [XDG RemoteDesktop persistence](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.RemoteDesktop.html)
 - [KDE portal application identification](https://develop.kde.org/docs/administration/portal-permissions/)
 - [Chromium physical vs virtual monitor selection](https://chromium.googlesource.com/chromium/src/+/HEAD/remoting/host/linux/portal_capture_stream_manager.cc)
+- [WebRTC PipeWire capture implementation](https://webrtc.googlesource.com/src/+/refs/heads/main/modules/desktop_capture/linux/wayland/shared_screencast_stream.cc)
 
 ## License
 
-MIT. Google Chrome Remote Desktop remains separately licensed and is not redistributed.
+MIT, retaining the original project's copyright notice. Google Chrome Remote Desktop remains separately licensed and is not redistributed.

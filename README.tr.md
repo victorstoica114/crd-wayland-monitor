@@ -1,5 +1,9 @@
 # Chrome Uzaktan Masaüstü — Mevcut Wayland Ekranı
 
+> Fork update: The multi-monitor, reconnection and client-resizing changes, and
+> their additional build requirements, are documented in the [English README](README.md).
+> The Turkish documentation below is retained from the upstream project.
+
 Kayıtlı Chrome Uzaktan Masaüstü cihazını **açık KDE Plasma Wayland masaüstüne** bağlar. Ayrı masaüstü açmaz ve RDP kullanmaz.
 
 Google veya KDE'nin resmî ürünü değildir. Deneysel uyumluluk yardımcısıdır; şu an tek bir Arch tabanlı KDE/Wayland sisteminde CRD **157.0.8103.19** ile doğrulanmıştır.

@@ -53,9 +53,9 @@ def host_config(argument):
     return valid[0]
 
 def build(output):
-    flags = shlex.split(run(['pkg-config', '--cflags', '--libs', 'gio-unix-2.0'], capture_output=True, text=True).stdout)
+    flags = shlex.split(run(['pkg-config', '--cflags', '--libs', 'gio-unix-2.0', 'libpipewire-0.3'], capture_output=True, text=True).stdout)
     run(['cc', '-Wall', '-Wextra', '-Werror', '-O2', '-fPIC', '-shared',
-         str(SOURCE / 'portal-monitor.c'), '-o', str(output), *flags, '-ldl'])
+         str(SOURCE / 'portal-monitor.c'), str(SOURCE / 'physical-resolution.c'), '-o', str(output), *flags, '-ldl'])
 
 def verify_requirements():
     if os.geteuid() == 0:
@@ -66,7 +66,7 @@ def verify_requirements():
         sys.exit('Run from the existing KDE Plasma Wayland desktop session.')
     missing = [name for name in ('cc', 'pkg-config', 'systemctl', 'busctl') if not shutil.which(name)]
     if missing:
-        sys.exit('Missing: ' + ', '.join(missing) + '. Install dependencies first: sudo pacman -S --needed base-devel glib2 python')
+        sys.exit('Missing: ' + ', '.join(missing) + '. Install dependencies first: sudo pacman -S --needed base-devel glib2 python pkgconf pipewire')
     if not Path('/opt/google/chrome-remote-desktop/chrome-remote-desktop-host').exists():
         sys.exit('Install the chrome-remote-desktop host package first. Google binaries are not bundled.')
     result = run(['busctl', '--user', 'get-property', 'org.freedesktop.portal.Desktop',
@@ -95,7 +95,7 @@ def install(args):
         build(library)
         STATE.mkdir(parents=True, mode=0o700, exist_ok=True)
         DEST.mkdir(parents=True, mode=0o700, exist_ok=True)
-        for name in ('launch.py', 'portal-monitor.c'):
+        for name in ('launch.py', 'portal-monitor.c', 'physical-resolution.c', 'physical-resolution.h'):
             atomic_write(DEST / name, (SOURCE / name).read_bytes())
         atomic_write(DEST / 'portal-monitor.so', library.read_bytes(), 0o700)
     atomic_write(DEST / 'settings.json', json.dumps({'host_config': str(config), 'host_id': data['host_id']}) + '\n')
