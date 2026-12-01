@@ -96,7 +96,9 @@ still passed to the host unchanged, but it is not remembered.
 When Google's host duplicates a remembered socket, the helper asks the portal
 for a new independent connection, waiting at most 1.5 seconds. If the portal
 returns an error or does not answer in time, the duplication fails (`ETIMEDOUT`
-for a timeout, otherwise `EIO`) and a warning is logged. The new descriptor is
+for a timeout, or `EIO` for a portal error or invalid reply) and a warning is
+logged. If the final local descriptor copy fails, its native `fcntl` error
+(such as `EINVAL` or `EMFILE`) is preserved. The new descriptor is
 close-on-exec and respects the caller's minimum descriptor number. Sockets that
 were not returned by such a request, other descriptor operations and other
 callers behave normally.
