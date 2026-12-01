@@ -8,65 +8,94 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <string.h>
+#include "capture-registry.h"
 #include "physical-resolution.h"
 
 /* Only the explicitly preloaded host process is affected. Authentication,
- * transport, and input injection remain implemented by the Google binary. */
+ * transport, and input injection remain implemented by the Google binary.
+ * CRD_HOST_PREFIX may be overridden only at compile time, for a test build. */
+#ifndef CRD_HOST_PREFIX
+#define CRD_HOST_PREFIX "/opt/google/chrome-remote-desktop/"
+#endif
+#define PORTAL_NAME "org.freedesktop.portal.Desktop"
+#define PORTAL_PATH "/org/freedesktop/portal/desktop"
+#define SCREENCAST_INTERFACE "org.freedesktop.portal.ScreenCast"
+#define SESSION_INTERFACE "org.freedesktop.portal.Session"
+/* Bound for opening one fresh remote; a stalled portal must not stall capture
+ * setup for long. */
+#define CAPTURE_TIMEOUT_MS 1500
+#define NOT_CAPTURE_SOCKET (-2)
+
 static GMutex lock;
 static char *start_path;
-static GDBusConnection *capture_connection;
-static char *capture_session;
-static dev_t capture_device;
-static ino_t capture_inode;
-static gboolean capture_socket_known;
 static _Thread_local gboolean opening_capture_socket;
-static _Thread_local GAsyncResult *finishing_capture_request;
 static const char *token_path(void) { return g_getenv("CRD_MONITOR_TOKEN_FILE"); }
+
+typedef int (*FcntlFunction)(int, int, ...);
 
 /* A dup() of a PipeWire protocol socket is not an independent connection.
  * WebRTC opens one protocol context per monitor and again on reconnect. Give
- * each of those contexts a new portal-authorized socket, preserving the portal
- * session, selected physical monitors, and the original access controls. */
-static int new_capture_socket(int original) {
+ * each of those contexts a new portal-authorized socket from the same portal
+ * session and D-Bus connection that delivered the original socket, preserving
+ * the selected physical monitors and the original access controls.
+ *
+ * Returns NOT_CAPTURE_SOCKET for descriptors that are not tracked portal
+ * sockets. For a tracked socket it never falls back to duplicating the shared
+ * original: on failure it returns -1 with errno ETIMEDOUT or EIO (or the errno
+ * of the final descriptor copy). */
+static int new_capture_socket(FcntlFunction real, int original, int minimum) {
     struct stat st;
-    if (fstat(original, &st)) return -2;
-    g_mutex_lock(&lock);
-    gboolean matches = capture_socket_known && st.st_dev == capture_device && st.st_ino == capture_inode;
-    GDBusConnection *connection = matches && capture_connection ? g_object_ref(capture_connection) : NULL;
-    char *session = matches ? g_strdup(capture_session) : NULL;
-    g_mutex_unlock(&lock);
-    if (!connection || !session) {
-        g_clear_object(&connection); g_free(session); return -2;
-    }
+    if (fstat(original, &st) || !S_ISSOCK(st.st_mode)) return NOT_CAPTURE_SOCKET;
+    CaptureSession *session = crd_capture_lookup_socket(st.st_dev, st.st_ino);
+    if (!session) return NOT_CAPTURE_SOCKET;
     opening_capture_socket = TRUE;
     GError *error = NULL;
     GUnixFDList *fds = NULL;
     GVariantBuilder options;
     g_variant_builder_init(&options, G_VARIANT_TYPE_VARDICT);
-    GVariant *reply = g_dbus_connection_call_with_unix_fd_list_sync(connection,
-        "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
-        "org.freedesktop.portal.ScreenCast", "OpenPipeWireRemote",
-        g_variant_new("(oa{sv})", session, &options), G_VARIANT_TYPE("(h)"),
-        G_DBUS_CALL_FLAGS_NONE, 10000, NULL, &fds, NULL, &error);
-    int result = -1;
-    if (reply && fds) {
-        gint handle;
+    /* No lock is held here; the session reference keeps its data alive. */
+    GVariant *reply = g_dbus_connection_call_with_unix_fd_list_sync(crd_capture_session_connection(session),
+        PORTAL_NAME, PORTAL_PATH, SCREENCAST_INTERFACE, "OpenPipeWireRemote",
+        g_variant_new("(oa{sv})", crd_capture_session_path(session), &options), G_VARIANT_TYPE("(h)"),
+        G_DBUS_CALL_FLAGS_NONE, CAPTURE_TIMEOUT_MS, NULL, &fds, NULL, &error);
+    int result = -1, failure = EIO;
+    if (reply) {
+        gint handle = -1, count = 0;
         g_variant_get(reply, "(h)", &handle);
-        result = g_unix_fd_list_get(fds, handle, &error);
+        const gint *descriptors = fds ? g_unix_fd_list_peek_fds(fds, &count) : NULL;
+        struct stat fresh;
+        if (handle >= 0 && handle < count && !fstat(descriptors[handle], &fresh) && S_ISSOCK(fresh.st_mode)) {
+            /* Our own close-on-exec copy at or above the caller's minimum; the
+             * list keeps and later closes its own descriptor. */
+            result = real(descriptors[handle], F_DUPFD_CLOEXEC, minimum);
+            if (result < 0) failure = errno;
+        }
+    } else if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT)) {
+        failure = ETIMEDOUT;
     }
-    if (result >= 0) g_message("crd-monitor: opened a fresh portal PipeWire connection for video capture");
-    else g_warning("crd-monitor: could not open a fresh portal PipeWire connection: %s", error ? error->message : "no descriptor");
+    opening_capture_socket = FALSE;
+    if (result >= 0) {
+        g_message("crd-monitor: opened a fresh portal PipeWire connection for video capture");
+    } else {
+        g_warning("crd-monitor: could not open an independent portal PipeWire connection; "
+                  "this capture stream fails instead of sharing the original socket");
+        if (error) g_debug("crd-monitor: portal request detail: %s", error->message);
+    }
     g_clear_error(&error);
     if (reply) g_variant_unref(reply);
     g_clear_object(&fds);
-    g_object_unref(connection);
-    g_free(session);
-    opening_capture_socket = FALSE;
-    if (result < 0) errno = EIO;
+    crd_capture_session_unref(session);
+    if (result < 0) errno = failure;
     return result;
 }
 
-typedef int (*FcntlFunction)(int, int, ...);
+static gboolean google_caller(void *caller) {
+    Dl_info info;
+    const char prefix[] = CRD_HOST_PREFIX;
+    return dladdr(caller, &info) && info.dli_fname &&
+           !strncmp(info.dli_fname, prefix, sizeof(prefix) - 1);
+}
+
 static int forward_fcntl(void *caller, const char *symbol, int fd, int command, va_list args) {
     FcntlFunction real = (FcntlFunction)dlsym(RTLD_NEXT, symbol);
     switch (command) {
@@ -84,22 +113,11 @@ static int forward_fcntl(void *caller, const char *symbol, int fd, int command, 
         return real(fd, command, va_arg(args, int));
     case F_DUPFD_CLOEXEC: {
         int argument = va_arg(args, int);
-        if (argument >= 0 && !opening_capture_socket) {
-            Dl_info info;
-            /* GLib's own fd-list copies and libpipewire internals retain normal
-             * dup semantics. Only Google's WebRTC caller is adapted. */
-            const char prefix[] = "/opt/google/chrome-remote-desktop/";
-            if (dladdr(caller, &info) && info.dli_fname &&
-                !strncmp(info.dli_fname, prefix, sizeof(prefix) - 1)) {
-                int fresh = new_capture_socket(fd);
-                if (fresh != -2) {
-                    if (fresh >= 0 && fresh < argument) {
-                        int moved = real(fresh, F_DUPFD_CLOEXEC, argument);
-                        close(fresh); fresh = moved;
-                    }
-                    return fresh;
-                }
-            }
+        /* GLib's own fd-list copies and libpipewire internals retain normal
+         * dup semantics. Only Google's WebRTC caller is adapted. */
+        if (argument >= 0 && !opening_capture_socket && google_caller(caller)) {
+            int fresh = new_capture_socket(real, fd, argument);
+            if (fresh != NOT_CAPTURE_SOCKET) return fresh;
         }
         return real(fd, command, argument);
     }
@@ -121,17 +139,20 @@ int fcntl64(int fd, int command, ...) {
     va_end(args); return result;
 }
 
+/* Each OpenPipeWireRemote request owns a reference to its own session. When
+ * its reply is ready the reference moves onto that request's GAsyncResult, so
+ * a finish called later, outside the callback, or in another order still finds
+ * exactly the session that made the request. */
 typedef struct {
+    CaptureSession *session;
     GAsyncReadyCallback callback;
     gpointer data;
-} CaptureCallback;
+} CaptureRequest;
 static void capture_ready(GObject *source, GAsyncResult *result, gpointer data) {
-    CaptureCallback *call = data;
-    GAsyncResult *previous = finishing_capture_request;
-    finishing_capture_request = result;
-    call->callback(source, result, call->data);
-    finishing_capture_request = previous;
-    g_free(call);
+    CaptureRequest request = *(CaptureRequest *)data;
+    g_free(data);
+    crd_capture_attach_result(result, request.session);
+    request.callback(source, result, request.data);
 }
 
 GVariant *g_dbus_connection_call_with_unix_fd_list_finish(GDBusConnection *connection,
@@ -139,20 +160,37 @@ GVariant *g_dbus_connection_call_with_unix_fd_list_finish(GDBusConnection *conne
     typedef GVariant *(*Function)(GDBusConnection *, GUnixFDList **, GAsyncResult *, GError **);
     Function real = (Function)dlsym(RTLD_NEXT, "g_dbus_connection_call_with_unix_fd_list_finish");
     GVariant *reply = real(connection, fds, result, error);
-    if (!opening_capture_socket && result == finishing_capture_request && reply && fds && *fds &&
-        g_variant_is_of_type(reply, G_VARIANT_TYPE("(h)"))) {
-        gint handle, count;
+    CaptureSession *session = crd_capture_steal_result(result);
+    if (!session) return reply;
+    if (reply && fds && *fds && g_variant_is_of_type(reply, G_VARIANT_TYPE("(h)"))) {
+        gint handle = -1, count = 0;
         g_variant_get(reply, "(h)", &handle);
         const gint *descriptors = g_unix_fd_list_peek_fds(*fds, &count);
         struct stat st;
         if (handle >= 0 && handle < count && !fstat(descriptors[handle], &st) && S_ISSOCK(st.st_mode)) {
-            g_mutex_lock(&lock);
-            capture_device = st.st_dev; capture_inode = st.st_ino; capture_socket_known = TRUE;
-            g_mutex_unlock(&lock);
-            g_message("crd-monitor: registered portal socket for independent video connections");
+            if (crd_capture_register_socket(session, st.st_dev, st.st_ino))
+                g_message("crd-monitor: registered portal socket for independent video connections");
+            else
+                g_message("crd-monitor: portal session closed before its PipeWire socket was delivered; not registered");
         }
     }
+    crd_capture_session_unref(session);
     return reply;
+}
+
+/* Forget a session when the portal reports Session.Closed or when the host
+ * closes it itself (the portal sends no Closed signal in that case). The
+ * D-Bus connection is part of the match, so other connections' sessions with
+ * the same path are unaffected. */
+static void observe_session_end(GDBusConnection *connection, GDBusMessage *message, gboolean incoming) {
+    const char *path = g_dbus_message_get_path(message);
+    if (!connection || !path || g_strcmp0(g_dbus_message_get_interface(message), SESSION_INTERFACE)) return;
+    GDBusMessageType type = g_dbus_message_get_message_type(message);
+    const char *member = g_dbus_message_get_member(message);
+    gboolean closed = incoming && type == G_DBUS_MESSAGE_TYPE_SIGNAL && !g_strcmp0(member, "Closed");
+    gboolean closing = !incoming && type == G_DBUS_MESSAGE_TYPE_METHOD_CALL && !g_strcmp0(member, "Close") &&
+                       !g_strcmp0(g_dbus_message_get_destination(message), PORTAL_NAME);
+    if (closed || closing) crd_capture_close_session(connection, path);
 }
 
 static char *read_token(void) {
@@ -209,6 +247,29 @@ static GDBusMessage *observe_response(GDBusConnection *connection,
     return message;
 }
 
+static GDBusMessage *observe_messages(GDBusConnection *connection,
+        GDBusMessage *message, gboolean incoming, gpointer data) {
+    observe_session_end(connection, message, incoming);
+    return observe_response(connection, message, incoming, data);
+}
+
+static void connection_closed(GDBusConnection *connection, gboolean remote, GError *error, gpointer data) {
+    (void)remote; (void)error; (void)data;
+    crd_capture_close_connection(connection);
+}
+
+/* Installed once per connection. Neither the filter nor the handler holds a
+ * reference to anything, so no reference cycle is created. */
+static void ensure_observer(GDBusConnection *connection) {
+    g_mutex_lock(&lock);
+    if (!g_object_get_data(G_OBJECT(connection), "crd-monitor-filter")) {
+        guint id = g_dbus_connection_add_filter(connection, observe_messages, NULL, NULL);
+        g_object_set_data(G_OBJECT(connection), "crd-monitor-filter", GUINT_TO_POINTER(id));
+        g_signal_connect(connection, "closed", G_CALLBACK(connection_closed), NULL);
+    }
+    g_mutex_unlock(&lock);
+}
+
 static GVariant *transform(GDBusConnection *connection, const char *destination,
         const char *object_path, const char *interface, const char *method,
         GVariant *parameters) {
@@ -221,14 +282,7 @@ static GVariant *transform(GDBusConnection *connection, const char *destination,
     if (!devices && !sources && !start) return NULL;
     const char *signature = start ? "(osa{sv})" : "(oa{sv})";
     if (!g_variant_is_of_type(parameters, G_VARIANT_TYPE(signature))) return NULL;
-    if (connection) {
-        g_mutex_lock(&lock);
-        if (!g_object_get_data(G_OBJECT(connection), "crd-monitor-filter")) {
-            guint id = g_dbus_connection_add_filter(connection, observe_response, NULL, NULL);
-            g_object_set_data(G_OBJECT(connection), "crd-monitor-filter", GUINT_TO_POINTER(id));
-        }
-        g_mutex_unlock(&lock);
-    }
+    if (connection) ensure_observer(connection);
     GVariant *options = g_variant_get_child_value(parameters, start ? 2 : 1);
     if (start) {
         const char *token = NULL;
@@ -276,21 +330,19 @@ void g_dbus_connection_call_with_unix_fd_list(GDBusConnection *connection,
         const gchar *, GVariant *, const GVariantType *, GDBusCallFlags, gint,
         GUnixFDList *, GCancellable *, GAsyncReadyCallback, gpointer);
     Function real = (Function)dlsym(RTLD_NEXT, "g_dbus_connection_call_with_unix_fd_list");
-    if (!opening_capture_socket && callback &&
-        !g_strcmp0(destination, "org.freedesktop.portal.Desktop") &&
-        !g_strcmp0(object_path, "/org/freedesktop/portal/desktop") &&
-        !g_strcmp0(interface, "org.freedesktop.portal.ScreenCast") &&
+    if (!opening_capture_socket && callback && G_IS_DBUS_CONNECTION(connection) &&
+        !g_strcmp0(destination, PORTAL_NAME) &&
+        !g_strcmp0(object_path, PORTAL_PATH) &&
+        !g_strcmp0(interface, SCREENCAST_INTERFACE) &&
         !g_strcmp0(method, "OpenPipeWireRemote") && parameters &&
         g_variant_is_of_type(parameters, G_VARIANT_TYPE("(oa{sv})"))) {
+        ensure_observer(connection);
         GVariant *session = g_variant_get_child_value(parameters, 0);
-        g_mutex_lock(&lock);
-        if (!capture_connection) capture_connection = g_object_ref(connection);
-        g_free(capture_session); capture_session = g_variant_dup_string(session, NULL);
-        g_mutex_unlock(&lock);
+        CaptureRequest *request = g_new(CaptureRequest, 1);
+        request->session = crd_capture_session_acquire(connection, g_variant_get_string(session, NULL));
+        request->callback = callback; request->data = user_data;
         g_variant_unref(session);
-        CaptureCallback *call = g_new(CaptureCallback, 1);
-        call->callback = callback; call->data = user_data;
-        callback = capture_ready; user_data = call;
+        callback = capture_ready; user_data = request;
     }
     GVariant *changed = transform(connection, destination, object_path, interface, method, parameters);
     real(connection, destination, object_path, interface, method, changed ? changed : parameters,

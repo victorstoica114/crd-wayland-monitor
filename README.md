@@ -16,7 +16,7 @@ This is an independent, experimental compatibility helper, not an official Googl
 - Runs Google's unmodified persistent host binary inside your logged-in Wayland session.
 - Preloads a small library **only in that process**. It changes the screen-source request from a virtual monitor to a physical monitor.
 - Exposes selected physical monitors as separate video streams, with normal monitor selection and input control in the CRD client.
-- Opens a fresh portal-authorized PipeWire connection for each capture context, avoiding shared-socket failures across monitors and reconnections.
+- Opens a fresh portal-authorized PipeWire connection for each capture context, avoiding shared-socket failures across monitors and reconnections. Each fresh connection comes from the same portal session and D-Bus connection that delivered the original socket (see [Capture sessions and errors](#capture-sessions-and-errors)).
 - Lets the compositor's actual capture size win when the client requests an arbitrary window size. **Resize desktop to fit** scales the displayed image; this helper does not change your physical monitors' resolutions.
 - Requests a persistent RemoteDesktop portal grant, stores the returned token privately, and rotates it when reused.
 - Keeps your existing Google registration, PIN and paired clients.
@@ -69,7 +69,7 @@ sh install.sh --status
 journalctl --user -u app-local.crd.WaylandMonitor.service -n 60 --no-pager
 ```
 
-Successful startup includes `selecting physical monitors as separate video streams`, `Portal remote desktop session initialization succeeded`, and on subsequent starts `restoring saved portal permission`. During capture, `opened a fresh portal PipeWire connection for video capture` confirms the independent connection path is active.
+Successful startup includes `selecting physical monitors as separate video streams`, `Portal remote desktop session initialization succeeded`, and on subsequent starts `restoring saved portal permission`. During capture, `opened a fresh portal PipeWire connection for video capture` confirms the independent connection path is active. `could not open an independent portal PipeWire connection` means the portal refused or did not answer in time; that capture stream fails (see [Capture sessions and errors](#capture-sessions-and-errors)). Check that the portal is running, then reconnect.
 
 ```sh
 sh install.sh --uninstall --restore-previous
@@ -78,6 +78,34 @@ sh install.sh --uninstall --restore-previous
 This removes the user service and desktop entry, and restores the previous system-service state if requested. The helper library and private state are retained for recovery; Google account registration is unchanged.
 
 Your state is stored under `$XDG_STATE_HOME/crd-wayland-monitor` (normally `~/.local/state/crd-wayland-monitor`) with private permissions. **Never publish this directory, `settings.json`, any host JSON, or portal tokens.** The source repository does not need any of these files.
+
+## Capture sessions and errors
+
+The helper remembers each PipeWire socket the portal returns to the host's
+`OpenPipeWireRemote` request, together with the portal session and D-Bus
+connection that made that request. Several sessions and connections can be
+active at once (for example during a reconnect) without affecting each other,
+and replies are matched to their own request even if they arrive or are
+processed out of order.
+
+A remembered socket is forgotten when the portal reports `Session.Closed`, when
+the host closes the session itself, or when the D-Bus connection closes. Other
+sessions keep working. A reply that arrives after its session was closed is
+still passed to the host unchanged, but it is not remembered.
+
+When Google's host duplicates a remembered socket, the helper asks the portal
+for a new independent connection, waiting at most 1.5 seconds. If the portal
+returns an error or does not answer in time, the duplication fails (`ETIMEDOUT`
+for a timeout, otherwise `EIO`) and a warning is logged. The new descriptor is
+close-on-exec and respects the caller's minimum descriptor number. Sockets that
+were not returned by such a request, other descriptor operations and other
+callers behave normally.
+
+**There is intentionally no fallback to duplicating the original socket.** A
+duplicate is the same PipeWire protocol connection, not a new one. Two capture
+contexts on one connection interfere with each other; that was the original
+cause of the multi-monitor and reconnection failures. A clear, logged failure
+is safer than a capture that appears to work and then breaks.
 
 ## Tested behavior and implementation limits
 
@@ -128,7 +156,14 @@ calls, malformed-message handling, private token storage and restoration, host
 selection, and installer failure behavior. Subprocess integration tests preload
 the built library and check `RTLD_NEXT`/`RTLD_DEFAULT` lookup scope, ordinary file
 descriptor operations, and unmodified PipeWire lookups outside Google's host.
-The suite does not connect to your real portal or change live services.
+A lifecycle test starts its own private `dbus-daemon` (skipped if `dbus-daemon`
+is not installed) with a fake portal that returns socket pairs. It covers
+overlapping sessions on separate connections, out-of-order and deferred
+replies, session and connection cleanup, portal errors and timeouts. For that
+test only, the library is built with a temporary host directory in place of
+`/opt/google/chrome-remote-desktop/`; this is a compile-time setting with no
+runtime override. The suite does not connect to your real portal or change live
+services.
 
 The helper relies on Google's GLib D-Bus implementation. A future CRD update can change that implementation; check logs and reconnect after upgrades. If injection no longer applies, do not assume that an online device entry means the desired physical monitor is captured.
 

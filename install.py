@@ -57,6 +57,9 @@ DEPENDENCIES = 'sudo pacman -S --needed base-devel glib2 python pkgconf pipewire
 # called directly, so only GIO is linked (no DT_NEEDED on libpipewire).
 COMPILE_PACKAGES = ('gio-unix-2.0', 'libpipewire-0.3')
 LINK_PACKAGES = ('gio-unix-2.0',)
+# Compiled into the preload library; headers are installed with them for recovery.
+LIBRARY_SOURCES = ('portal-monitor.c', 'capture-registry.c', 'physical-resolution.c')
+LIBRARY_HEADERS = ('capture-registry.h', 'physical-resolution.h')
 
 def pkg_config(option, packages):
     try:
@@ -74,10 +77,11 @@ def build_flags():
     """Return (compile flags, link flags); exits clearly if headers are missing."""
     return pkg_config('--cflags', COMPILE_PACKAGES), [*pkg_config('--libs', LINK_PACKAGES), '-ldl']
 
-def build(output):
+def build(output, defines=()):
+    """Build the preload library. Only tests pass defines (a test host prefix)."""
     cflags, libs = build_flags()
-    run(['cc', '-Wall', '-Wextra', '-Werror', '-O2', '-fPIC', '-shared', *cflags,
-         str(SOURCE / 'portal-monitor.c'), str(SOURCE / 'physical-resolution.c'), '-o', str(output), *libs])
+    run(['cc', '-Wall', '-Wextra', '-Werror', '-O2', '-fPIC', '-shared', *defines, *cflags,
+         *(str(SOURCE / name) for name in LIBRARY_SOURCES), '-o', str(output), *libs])
 
 def verify_requirements():
     if os.geteuid() == 0:
@@ -118,7 +122,7 @@ def install(args):
         build(library)
         STATE.mkdir(parents=True, mode=0o700, exist_ok=True)
         DEST.mkdir(parents=True, mode=0o700, exist_ok=True)
-        for name in ('launch.py', 'portal-monitor.c', 'physical-resolution.c', 'physical-resolution.h'):
+        for name in ('launch.py', *LIBRARY_SOURCES, *LIBRARY_HEADERS):
             atomic_write(DEST / name, (SOURCE / name).read_bytes())
         atomic_write(DEST / 'portal-monitor.so', library.read_bytes(), 0o700)
     atomic_write(DEST / 'settings.json', json.dumps({'host_config': str(config), 'host_id': data['host_id']}) + '\n')

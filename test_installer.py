@@ -97,6 +97,10 @@ class InstallerTests(unittest.TestCase):
         self.assertIn('-lgio', command)
         self.assertIn('-ldl', command)
         self.assertFalse(any(flag.startswith('-l') and 'pipewire' in flag for flag in command))
+        for name in installer.LIBRARY_SOURCES:
+            self.assertIn(str(installer.SOURCE / name), command)
+        # Production builds keep the compiled-in Google host prefix.
+        self.assertFalse(any(flag.startswith('-DCRD_HOST_PREFIX') for flag in command))
 
     def test_missing_development_files_exit_clearly_before_services(self):
         self.registration()
