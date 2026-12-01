@@ -97,10 +97,14 @@ class InstallerTests(unittest.TestCase):
         self.assertIn('-lgio', command)
         self.assertIn('-ldl', command)
         self.assertFalse(any(flag.startswith('-l') and 'pipewire' in flag for flag in command))
+        # Every runtime module is built; the installed build keeps the real host path.
+        self.assertEqual(set(installer.LIBRARY_SOURCES), {'portal-monitor.c', 'capture-registry.c',
+                                                          'physical-resolution.c', 'host-identity.c'})
+        self.assertEqual(set(installer.LIBRARY_HEADERS), {'capture-registry.h', 'physical-resolution.h',
+                                                          'host-identity.h'})
         for name in installer.LIBRARY_SOURCES:
             self.assertIn(str(installer.SOURCE / name), command)
-        # Production builds keep the compiled-in Google host prefix.
-        self.assertFalse(any(flag.startswith('-DCRD_HOST_PREFIX') for flag in command))
+        self.assertFalse(any('CRD_HOST_PREFIX' in flag for flag in command))
 
     def test_missing_development_files_exit_clearly_before_services(self):
         self.registration()

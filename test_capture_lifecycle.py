@@ -2,7 +2,8 @@
 
 A test build of the preload library recognises a temporary host prefix
 (compile-time only). The test program is a genuine executable inside that
-prefix, so the real fcntl caller gate is exercised. It starts its own private
+prefix, named chrome-remote-desktop-host as the exact host identity requires,
+so the real host-process and fcntl caller gates are exercised. It starts its own private
 dbus-daemon (GTestDBus) and fake portal; the user's session bus, portal and
 desktop are never contacted.
 """
@@ -38,8 +39,10 @@ class CaptureLifecycleTests(unittest.TestCase):
             prefix = str(host) + '/'
             self.assertFalse(set(prefix) & {'"', '\\'}, prefix)
             library = root / 'portal-monitor-test.so'
-            build(library, defines=['-DCRD_HOST_PREFIX="%s"' % prefix])
-            program = host / 'crd-capture-lifecycle-test'
+            build(library, test_host_prefix=prefix)
+            # Test-only copy of the lifecycle program under the exact host
+            # executable name the library's identity check accepts.
+            program = host / 'chrome-remote-desktop-host'
             gio = ('gio-unix-2.0',)
             subprocess.run(['cc', '-Wall', '-Wextra', '-Werror', '-O2', *pkg_config('--cflags', gio),
                             str(SOURCE / 'capture-lifecycle-test.c'), '-o', str(program),

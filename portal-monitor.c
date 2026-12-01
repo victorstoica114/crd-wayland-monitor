@@ -10,13 +10,15 @@
 #include <string.h>
 #include "capture-registry.h"
 #include "physical-resolution.h"
+#include "host-identity.h"
 
-/* Only the explicitly preloaded host process is affected. Authentication,
- * transport, and input injection remain implemented by the Google binary.
- * CRD_HOST_PREFIX may be overridden only at compile time, for a test build. */
-#ifndef CRD_HOST_PREFIX
-#define CRD_HOST_PREFIX "/opt/google/chrome-remote-desktop/"
-#endif
+/* LD_PRELOAD is inherited by child processes, so this library can be loaded
+ * into processes other than the host. Its portal and capture adaptations are
+ * active only in the genuine configured host executable (see
+ * host-identity.c, which owns the compile-time CRD_HOST_PREFIX) and not in its
+ * post-fork children; elsewhere every wrapper forwards unchanged.
+ * Authentication, transport, and input injection remain implemented by the
+ * Google binary. */
 #define PORTAL_NAME "org.freedesktop.portal.Desktop"
 #define PORTAL_PATH "/org/freedesktop/portal/desktop"
 #define SCREENCAST_INTERFACE "org.freedesktop.portal.ScreenCast"
@@ -89,15 +91,15 @@ static int new_capture_socket(FcntlFunction real, int original, int minimum) {
     return result;
 }
 
-static gboolean google_caller(void *caller) {
-    Dl_info info;
-    const char prefix[] = CRD_HOST_PREFIX;
-    return dladdr(caller, &info) && info.dli_fname &&
-           !strncmp(info.dli_fname, prefix, sizeof(prefix) - 1);
-}
+/* Next definitions after this library, resolved once rather than through the
+ * loader on every call. */
+static _Atomic(void *) next_fcntl, next_fcntl64;
+static _Atomic(void *) next_call, next_call_with_fds, next_call_with_fds_finish;
 
-static int forward_fcntl(void *caller, const char *symbol, int fd, int command, va_list args) {
-    FcntlFunction real = (FcntlFunction)dlsym(RTLD_NEXT, symbol);
+static int forward_fcntl(void *caller, _Atomic(void *) *slot, const char *symbol,
+                         int fd, int command, va_list args) {
+    FcntlFunction real = (FcntlFunction)crd_next_symbol(slot, symbol);
+    if (!real) { errno = ENOSYS; return -1; }
     switch (command) {
     case F_GETFD: case F_GETFL: case F_GETOWN:
     case F_GETSIG: case F_GETLEASE: case F_GETPIPE_SZ: case F_GET_SEALS:
@@ -114,8 +116,10 @@ static int forward_fcntl(void *caller, const char *symbol, int fd, int command, 
     case F_DUPFD_CLOEXEC: {
         int argument = va_arg(args, int);
         /* GLib's own fd-list copies and libpipewire internals retain normal
-         * dup semantics. Only Google's WebRTC caller is adapted. */
-        if (argument >= 0 && !opening_capture_socket && google_caller(caller)) {
+         * dup semantics. Only callers in the genuine host's own image or
+         * libraries are adapted, and never in a post-fork child. The helper
+         * makes its own CLOEXEC copy at or above the caller's minimum. */
+        if (argument >= 0 && !opening_capture_socket && crd_host_caller(caller)) {
             int fresh = new_capture_socket(real, fd, argument);
             if (fresh != NOT_CAPTURE_SOCKET) return fresh;
         }
@@ -130,12 +134,12 @@ static int forward_fcntl(void *caller, const char *symbol, int fd, int command, 
 
 int fcntl(int fd, int command, ...) {
     va_list args; va_start(args, command);
-    int result = forward_fcntl(__builtin_return_address(0), "fcntl", fd, command, args);
+    int result = forward_fcntl(__builtin_return_address(0), &next_fcntl, "fcntl", fd, command, args);
     va_end(args); return result;
 }
 int fcntl64(int fd, int command, ...) {
     va_list args; va_start(args, command);
-    int result = forward_fcntl(__builtin_return_address(0), "fcntl64", fd, command, args);
+    int result = forward_fcntl(__builtin_return_address(0), &next_fcntl64, "fcntl64", fd, command, args);
     va_end(args); return result;
 }
 
@@ -158,8 +162,12 @@ static void capture_ready(GObject *source, GAsyncResult *result, gpointer data) 
 GVariant *g_dbus_connection_call_with_unix_fd_list_finish(GDBusConnection *connection,
         GUnixFDList **fds, GAsyncResult *result, GError **error) {
     typedef GVariant *(*Function)(GDBusConnection *, GUnixFDList **, GAsyncResult *, GError **);
-    Function real = (Function)dlsym(RTLD_NEXT, "g_dbus_connection_call_with_unix_fd_list_finish");
+    Function real = (Function)crd_next_symbol(&next_call_with_fds_finish,
+        "g_dbus_connection_call_with_unix_fd_list_finish");
     GVariant *reply = real(connection, fds, result, error);
+    /* Ordinary processes and post-fork children only delegate; they do no
+     * registry work, even on state inherited from the host. */
+    if (!crd_host_process()) return reply;
     CaptureSession *session = crd_capture_steal_result(result);
     if (!session) return reply;
     if (reply && fds && *fds && g_variant_is_of_type(reply, G_VARIANT_TYPE("(h)"))) {
@@ -249,13 +257,15 @@ static GDBusMessage *observe_response(GDBusConnection *connection,
 
 static GDBusMessage *observe_messages(GDBusConnection *connection,
         GDBusMessage *message, gboolean incoming, gpointer data) {
+    /* A filter inherited across fork() is not the child's own. */
+    if (!crd_host_process()) return message;
     observe_session_end(connection, message, incoming);
     return observe_response(connection, message, incoming, data);
 }
 
 static void connection_closed(GDBusConnection *connection, gboolean remote, GError *error, gpointer data) {
     (void)remote; (void)error; (void)data;
-    crd_capture_close_connection(connection);
+    if (crd_host_process()) crd_capture_close_connection(connection);
 }
 
 /* Installed once per connection. Neither the filter nor the handler holds a
@@ -329,8 +339,9 @@ void g_dbus_connection_call_with_unix_fd_list(GDBusConnection *connection,
     typedef void (*Function)(GDBusConnection *, const gchar *, const gchar *, const gchar *,
         const gchar *, GVariant *, const GVariantType *, GDBusCallFlags, gint,
         GUnixFDList *, GCancellable *, GAsyncReadyCallback, gpointer);
-    Function real = (Function)dlsym(RTLD_NEXT, "g_dbus_connection_call_with_unix_fd_list");
-    if (!opening_capture_socket && callback && G_IS_DBUS_CONNECTION(connection) &&
+    Function real = (Function)crd_next_symbol(&next_call_with_fds, "g_dbus_connection_call_with_unix_fd_list");
+    gboolean host = crd_host_process();
+    if (host && !opening_capture_socket && callback && G_IS_DBUS_CONNECTION(connection) &&
         !g_strcmp0(destination, PORTAL_NAME) &&
         !g_strcmp0(object_path, PORTAL_PATH) &&
         !g_strcmp0(interface, SCREENCAST_INTERFACE) &&
@@ -344,7 +355,7 @@ void g_dbus_connection_call_with_unix_fd_list(GDBusConnection *connection,
         g_variant_unref(session);
         callback = capture_ready; user_data = request;
     }
-    GVariant *changed = transform(connection, destination, object_path, interface, method, parameters);
+    GVariant *changed = host ? transform(connection, destination, object_path, interface, method, parameters) : NULL;
     real(connection, destination, object_path, interface, method, changed ? changed : parameters,
         reply_type, flags, timeout, fd_list, cancellable, callback, user_data);
     if (changed) g_variant_unref(changed);
@@ -358,8 +369,9 @@ void g_dbus_connection_call(GDBusConnection *connection,
     typedef void (*Function)(GDBusConnection *, const gchar *, const gchar *, const gchar *,
         const gchar *, GVariant *, const GVariantType *, GDBusCallFlags, gint,
         GCancellable *, GAsyncReadyCallback, gpointer);
-    Function real = (Function)dlsym(RTLD_NEXT, "g_dbus_connection_call");
-    GVariant *changed = transform(connection, destination, object_path, interface, method, parameters);
+    Function real = (Function)crd_next_symbol(&next_call, "g_dbus_connection_call");
+    GVariant *changed = crd_host_process() ?
+        transform(connection, destination, object_path, interface, method, parameters) : NULL;
     real(connection, destination, object_path, interface, method, changed ? changed : parameters,
         reply_type, flags, timeout, cancellable, callback, user_data);
     if (changed) g_variant_unref(changed);
@@ -370,6 +382,7 @@ static GVariant *request(const char *method, const char *interface, GVariant *p)
     return transform(NULL, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", interface, method, p);
 }
 int main(void) {
+    crd_test_host_identity();
     crd_test_physical_resolution();
     const char *rd = "org.freedesktop.portal.RemoteDesktop";
     const char *sc = "org.freedesktop.portal.ScreenCast";

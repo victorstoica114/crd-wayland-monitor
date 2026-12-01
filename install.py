@@ -58,8 +58,8 @@ DEPENDENCIES = 'sudo pacman -S --needed base-devel glib2 python pkgconf pipewire
 COMPILE_PACKAGES = ('gio-unix-2.0', 'libpipewire-0.3')
 LINK_PACKAGES = ('gio-unix-2.0',)
 # Compiled into the preload library; headers are installed with them for recovery.
-LIBRARY_SOURCES = ('portal-monitor.c', 'capture-registry.c', 'physical-resolution.c')
-LIBRARY_HEADERS = ('capture-registry.h', 'physical-resolution.h')
+LIBRARY_SOURCES = ('portal-monitor.c', 'capture-registry.c', 'physical-resolution.c', 'host-identity.c')
+LIBRARY_HEADERS = ('capture-registry.h', 'physical-resolution.h', 'host-identity.h')
 
 def pkg_config(option, packages):
     try:
@@ -77,10 +77,18 @@ def build_flags():
     """Return (compile flags, link flags); exits clearly if headers are missing."""
     return pkg_config('--cflags', COMPILE_PACKAGES), [*pkg_config('--libs', LINK_PACKAGES), '-ldl']
 
-def build(output, defines=()):
-    """Build the preload library. Only tests pass defines (a test host prefix)."""
+def build(output, test_host_prefix=None):
+    """Build the preload library. test_host_prefix is for the test suite only:
+    it compiles a different host directory into that test build. The installer
+    never passes it, and the library has no runtime override."""
     cflags, libs = build_flags()
-    run(['cc', '-Wall', '-Wextra', '-Werror', '-O2', '-fPIC', '-shared', *defines, *cflags,
+    defines = []
+    if test_host_prefix is not None:
+        prefix = str(test_host_prefix)
+        if not prefix.startswith('/') or not prefix.endswith('/') or '"' in prefix or '\\' in prefix:
+            raise ValueError('test host prefix must be an absolute directory ending in /')
+        defines.append('-DCRD_HOST_PREFIX="' + prefix + '"')
+    run(['cc', '-Wall', '-Wextra', '-Werror', '-O2', '-fPIC', '-shared', *cflags, *defines,
          *(str(SOURCE / name) for name in LIBRARY_SOURCES), '-o', str(output), *libs])
 
 def verify_requirements():
