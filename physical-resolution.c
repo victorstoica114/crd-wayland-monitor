@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "physical-resolution.h"
+#include "host-identity.h"
 #include <dlfcn.h>
 #include <stdatomic.h>
 #include <string.h>
@@ -39,7 +40,6 @@
 typedef int (*ConnectFunction)(struct pw_stream *, enum pw_direction, uint32_t,
                               enum pw_stream_flags, const struct spa_pod **, uint32_t);
 typedef int (*UpdateFunction)(struct pw_stream *, const struct spa_pod **, uint32_t);
-typedef void *(*LookupFunction)(void *, const char *);
 static _Atomic(ConnectFunction) real_connect;
 static _Atomic(UpdateFunction) real_update;
 
@@ -150,23 +150,32 @@ static int physical_update(struct pw_stream *stream, const struct spa_pod **para
     return result;
 }
 
+/* Returns the adapter for a host lookup of a PipeWire video entry point
+ * through an explicit handle, or NULL for every other lookup. Kept out of
+ * line so the identity checks' locals never live in the musttail frame. */
+static __attribute__((noinline)) void *adapted_lookup(CrdLookupFunction real, void *handle,
+                                                      const char *name, const void *caller) {
+    gboolean is_connect = !strcmp(name, "pw_stream_connect");
+    if (!is_connect && strcmp(name, "pw_stream_update_params")) return NULL;
+    if (!crd_host_caller(caller)) return NULL;
+    /* An explicit handle's lookup scope does not depend on the caller. */
+    void *function = real(handle, name);
+    if (!function) return NULL;
+    if (is_connect) {
+        atomic_store(&real_connect, (ConnectFunction)function);
+        return (void *)physical_connect;
+    }
+    atomic_store(&real_update, (UpdateFunction)function);
+    return (void *)physical_update;
+}
+
 void *dlsym(void *handle, const char *name) {
-    LookupFunction real = (LookupFunction)dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5");
-    if (handle != RTLD_DEFAULT && handle != RTLD_NEXT &&
-        (!strcmp(name, "pw_stream_connect") || !strcmp(name, "pw_stream_update_params"))) {
-        Dl_info caller;
-        const char prefix[] = "/opt/google/chrome-remote-desktop/";
-        if (dladdr(__builtin_return_address(0), &caller) && caller.dli_fname &&
-            !strncmp(caller.dli_fname, prefix, sizeof(prefix) - 1)) {
-            void *function = real(handle, name);
-            if (!function) return NULL;
-            if (!strcmp(name, "pw_stream_connect")) {
-                atomic_store(&real_connect, (ConnectFunction)function);
-                return (void *)physical_connect;
-            }
-            atomic_store(&real_update, (UpdateFunction)function);
-            return (void *)physical_update;
-        }
+    CrdLookupFunction real = crd_real_dlsym();
+    if (__builtin_expect(!real, 0)) return NULL;
+    if (handle != RTLD_DEFAULT && handle != RTLD_NEXT) {
+        void *adapted = adapted_lookup(real, handle, name, __builtin_return_address(0));
+        /* A failed host lookup falls through so dlerror() reports it. */
+        if (adapted) return adapted;
     }
     /* Preserve the original caller address for RTLD_NEXT/DEFAULT lookups. A
      * normal nested call would change their symbol-lookup scope. */

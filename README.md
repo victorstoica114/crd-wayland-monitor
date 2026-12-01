@@ -14,7 +14,7 @@ This is an independent, experimental compatibility helper, not an official Googl
 ## What it does
 
 - Runs Google's unmodified persistent host binary inside your logged-in Wayland session.
-- Preloads a small library **only in that process**. It changes the screen-source request from a virtual monitor to a physical monitor.
+- Starts that host with a small helper library in `LD_PRELOAD` (only for this per-user service; nothing is installed system-wide). It changes the screen-source request from a virtual monitor to a physical monitor. `LD_PRELOAD` is inherited, so child processes the host starts load the library too; its adaptations activate only in the genuine host executable itself (see below).
 - Exposes selected physical monitors as separate video streams, with normal monitor selection and input control in the CRD client.
 - Opens a fresh portal-authorized PipeWire connection for each capture context, avoiding shared-socket failures across monitors and reconnections.
 - Lets the compositor's actual capture size win when the client requests an arbitrary window size. **Resize desktop to fit** scales the displayed image; this helper does not change your physical monitors' resolutions.
@@ -105,6 +105,21 @@ Other PipeWire callers are not wrapped. The `dlsym` forwarding shim currently
 uses the x86-64 glibc symbol version; other architectures and libc implementations
 are deliberately rejected at build time.
 
+Scope of the preloaded library: every process that inherits the service's
+`LD_PRELOAD` loads it, and its `dlsym`, `fcntl`/`fcntl64` and GLib D-Bus
+wrappers are present there. Outside the host they only forward to the next
+definition, using pointers resolved once and cached, so ordinary descriptor
+operations do not go through the dynamic loader on each call. The portal and
+capture adaptations activate only when `/proc/self/exe` is the configured
+`/opt/google/chrome-remote-desktop/chrome-remote-desktop-host` (`argv[0]` is
+ignored), only for callers in that executable or in libraries loaded from its
+directory (not GLib, libpipewire or other system libraries), and not in a
+child created by `fork()`. Limitations remain: the wrappers are still
+interposed in every inheriting process; opening a fresh portal connection
+performs D-Bus calls, allocates and locks, so that path is not
+async-signal-safe; and host identification assumes the host package is not
+replaced by an untrusted file at that path.
+
 This remains a compatibility workaround for one tested CRD version. Other monitor
 layouts, fractional scaling, hotplug, lock-screen access and a full reboot have
 not been validated by these tests. The helper still requires an existing local
@@ -128,6 +143,12 @@ calls, malformed-message handling, private token storage and restoration, host
 selection, and installer failure behavior. Subprocess integration tests preload
 the built library and check `RTLD_NEXT`/`RTLD_DEFAULT` lookup scope, ordinary file
 descriptor operations, and unmodified PipeWire lookups outside Google's host.
+A test-only build compiles in a temporary host directory to check host
+identification with PIE and non-PIE test executables: a genuine host with a
+misleading `argv[0]` is adapted (through a mock PipeWire provider), an
+executable elsewhere claiming a Google `argv[0]` is not, host-directory
+libraries are adapted while other libraries and post-fork children are not,
+and the descriptor wrappers do not repeat loader lookups.
 The suite does not connect to your real portal or change live services.
 
 The helper relies on Google's GLib D-Bus implementation. A future CRD update can change that implementation; check logs and reconnect after upgrades. If injection no longer applies, do not assume that an online device entry means the desired physical monitor is captured.

@@ -74,10 +74,22 @@ def build_flags():
     """Return (compile flags, link flags); exits clearly if headers are missing."""
     return pkg_config('--cflags', COMPILE_PACKAGES), [*pkg_config('--libs', LINK_PACKAGES), '-ldl']
 
-def build(output):
+SOURCES = ('portal-monitor.c', 'physical-resolution.c', 'host-identity.c')
+HEADERS = ('physical-resolution.h', 'host-identity.h')
+
+def build(output, test_host_prefix=None):
+    """Build the preload library. test_host_prefix is for the test suite only:
+    it compiles a different host directory into that test build. The installer
+    never passes it, and the library has no runtime override."""
     cflags, libs = build_flags()
-    run(['cc', '-Wall', '-Wextra', '-Werror', '-O2', '-fPIC', '-shared', *cflags,
-         str(SOURCE / 'portal-monitor.c'), str(SOURCE / 'physical-resolution.c'), '-o', str(output), *libs])
+    defines = []
+    if test_host_prefix is not None:
+        prefix = str(test_host_prefix)
+        if not prefix.startswith('/') or not prefix.endswith('/') or '"' in prefix or '\\' in prefix:
+            raise ValueError('test host prefix must be an absolute directory ending in /')
+        defines.append('-DCRD_HOST_PREFIX="' + prefix + '"')
+    run(['cc', '-Wall', '-Wextra', '-Werror', '-O2', '-fPIC', '-shared', *cflags, *defines,
+         *(str(SOURCE / name) for name in SOURCES), '-o', str(output), *libs])
 
 def verify_requirements():
     if os.geteuid() == 0:
@@ -118,7 +130,7 @@ def install(args):
         build(library)
         STATE.mkdir(parents=True, mode=0o700, exist_ok=True)
         DEST.mkdir(parents=True, mode=0o700, exist_ok=True)
-        for name in ('launch.py', 'portal-monitor.c', 'physical-resolution.c', 'physical-resolution.h'):
+        for name in ('launch.py', *SOURCES, *HEADERS):
             atomic_write(DEST / name, (SOURCE / name).read_bytes())
         atomic_write(DEST / 'portal-monitor.so', library.read_bytes(), 0o700)
     atomic_write(DEST / 'settings.json', json.dumps({'host_config': str(config), 'host_id': data['host_id']}) + '\n')
