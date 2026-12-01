@@ -15,7 +15,7 @@ Google veya KDE'nin resmî ürünü değildir. Deneysel uyumluluk yardımcısıd
 Gereksinimler: Arch Linux veya türevi, KDE Plasma Wayland, çalışan KDE ekran portalı, RemoteDesktop portalı sürüm 2, PipeWire/EIS ve derleme araçları. Eksik araçları normal paket yönetiminizle kurun:
 
 ```sh
-sudo pacman -S --needed base-devel glib2 python pkgconf
+sudo pacman -S --needed base-devel glib2 python pkgconf pipewire
 ```
 
 GitHub'dan kaynak arşivini indirin, açın ve **Install.desktop** dosyasını çalıştırın. KDE ilk açılışta izin/güven onayı isteyebilir. Alternatif olarak klasörde:

@@ -1,6 +1,7 @@
 """Exercise the built preload library without a portal, host or live service."""
 import os
 from pathlib import Path
+import platform
 import subprocess
 import sys
 import tempfile
@@ -68,6 +69,70 @@ class PreloadTests(unittest.TestCase):
                     return 6;
                 }
             ''',
+            # Mock "next" fcntl provider. It sits after the preload and before
+            # libc in the global search order, so RTLD_NEXT from the preload
+            # reaches it. Only the test command is intercepted.
+            'mock_fcntl.c': '''
+                #define _GNU_SOURCE
+                #include <dlfcn.h>
+                #include <stdarg.h>
+                #define CRD_MOCK_COMMAND 0x7ead
+                static const char *last_symbol;
+                static int last_command = -1;
+                static void *last_argument;
+                void crd_mock_fcntl_last(const char **symbol, int *command, void **argument) {
+                    *symbol = last_symbol; *command = last_command; *argument = last_argument;
+                }
+                static int mock(const char *symbol, int fd, int command, va_list args) {
+                    void *argument = va_arg(args, void *);
+                    if (command == CRD_MOCK_COMMAND) {
+                        last_symbol = symbol; last_command = command; last_argument = argument;
+                        return 4242;
+                    }
+                    typedef int (*Function)(int, int, ...);
+                    Function next = (Function)dlsym(RTLD_NEXT, symbol);
+                    return next ? next(fd, command, argument) : -1;
+                }
+                int fcntl(int fd, int command, ...) {
+                    va_list args; va_start(args, command);
+                    int result = mock("fcntl", fd, command, args);
+                    va_end(args); return result;
+                }
+                int fcntl64(int fd, int command, ...) {
+                    va_list args; va_start(args, command);
+                    int result = mock("fcntl64", fd, command, args);
+                    va_end(args); return result;
+                }
+            ''',
+            'fcntl_main.c': '''
+                #define _GNU_SOURCE
+                #include <dlfcn.h>
+                #include <stdint.h>
+                #include <string.h>
+                #define CRD_MOCK_COMMAND 0x7ead
+                void crd_mock_fcntl_last(const char **symbol, int *command, void **argument);
+                int main(void) {
+                    typedef int (*Function)(int, int, ...);
+                    const char *names[] = {"fcntl", "fcntl64"};
+                    const uint64_t values[] = {UINT64_C(0x123456789abcdef0), UINT64_C(0xfedcba9876543210)};
+                    for (unsigned i = 0; i < 2; i++) {
+                        Function wrapper = (Function)dlsym(RTLD_DEFAULT, names[i]);
+                        Dl_info information;
+                        if (!wrapper || !dladdr((void *)wrapper, &information) ||
+                            !information.dli_fname ||
+                            !strstr(information.dli_fname, "portal-monitor.so"))
+                            return 10 + i;
+                        void *value = (void *)(uintptr_t)values[i];
+                        if (wrapper(7, CRD_MOCK_COMMAND, value) != 4242) return 20 + i;
+                        const char *symbol = NULL; int command = 0; void *argument = NULL;
+                        crd_mock_fcntl_last(&symbol, &command, &argument);
+                        if (!symbol || strcmp(symbol, names[i])) return 30 + i;
+                        if (command != CRD_MOCK_COMMAND) return 40 + i;
+                        if (argument != value) return 50 + i;
+                    }
+                    return 0;
+                }
+            ''',
         }
         for name, content in sources.items():
             (cls.directory / name).write_text(textwrap.dedent(content))
@@ -83,6 +148,18 @@ class PreloadTests(unittest.TestCase):
             '-L' + str(cls.directory), '-Wl,--no-as-needed', '-lprobe_a', '-lprobe_b',
             '-Wl,-rpath,' + str(cls.directory), '-ldl',
         ], check=True)
+        cls.fcntl_probe = None
+        if platform.machine() == 'x86_64':
+            subprocess.run([
+                *compiler, '-fPIC', '-shared', str(cls.directory / 'mock_fcntl.c'),
+                '-o', str(cls.directory / 'libmockfcntl.so'), '-ldl',
+            ], check=True)
+            cls.fcntl_probe = cls.directory / 'fcntl-main'
+            subprocess.run([
+                *compiler, str(cls.directory / 'fcntl_main.c'), '-o', str(cls.fcntl_probe),
+                '-L' + str(cls.directory), '-Wl,--no-as-needed', '-lmockfcntl',
+                '-Wl,-rpath,' + str(cls.directory), '-ldl',
+            ], check=True)
 
     def run_preloaded(self, arguments):
         result = subprocess.run(arguments, env=self.environment, capture_output=True, text=True, timeout=20)
@@ -96,6 +173,11 @@ class PreloadTests(unittest.TestCase):
 
     def test_non_google_pipewire_lookups_are_not_wrapped(self):
         self.run_preloaded([str(self.probe), 'pipewire'])
+
+    def test_unknown_fcntl_word_is_forwarded_full_width_by_both_wrappers(self):
+        if self.fcntl_probe is None:
+            self.skipTest('full-width unknown fcntl argument check targets x86-64/glibc')
+        self.run_preloaded([str(self.fcntl_probe)])
 
     def test_ordinary_descriptor_operations_are_unchanged(self):
         self.run_preloaded([sys.executable, '-c', textwrap.dedent('''

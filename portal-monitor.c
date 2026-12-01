@@ -109,9 +109,12 @@ static int forward_fcntl(void *caller, const char *symbol, int fd, int command, 
     case F_GET_RW_HINT: case F_SET_RW_HINT:
     case F_GET_FILE_RW_HINT: case F_SET_FILE_RW_HINT:
         return real(fd, command, va_arg(args, void *));
-    default: {
+    case F_DUPFD: case F_SETFD: case F_SETFL: case F_SETOWN:
+    case F_SETSIG: case F_SETLEASE: case F_NOTIFY: case F_SETPIPE_SZ: case F_ADD_SEALS:
+        return real(fd, command, va_arg(args, int));
+    case F_DUPFD_CLOEXEC: {
         int argument = va_arg(args, int);
-        if (command == F_DUPFD_CLOEXEC && argument >= 0 && !opening_capture_socket) {
+        if (argument >= 0 && !opening_capture_socket) {
             Dl_info info;
             /* GLib's own fd-list copies and libpipewire internals retain normal
              * dup semantics. Only Google's WebRTC caller is adapted. */
@@ -130,6 +133,10 @@ static int forward_fcntl(void *caller, const char *symbol, int fd, int command, 
         }
         return real(fd, command, argument);
     }
+    default:
+        /* Unknown commands may take a pointer or a full machine word. Like
+         * glibc's own Linux fcntl64, forward the whole word unchanged. */
+        return real(fd, command, va_arg(args, void *));
     }
 }
 

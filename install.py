@@ -52,10 +52,32 @@ def host_config(argument):
         sys.exit('One existing CRD registration is required. Register through https://remotedesktop.google.com/headless first; for multiple registrations use --host-config PATH.')
     return valid[0]
 
+DEPENDENCIES = 'sudo pacman -S --needed base-devel glib2 python pkgconf pipewire'
+# PipeWire/SPA headers are needed to compile, but no PipeWire function is
+# called directly, so only GIO is linked (no DT_NEEDED on libpipewire).
+COMPILE_PACKAGES = ('gio-unix-2.0', 'libpipewire-0.3')
+LINK_PACKAGES = ('gio-unix-2.0',)
+
+def pkg_config(option, packages):
+    try:
+        result = subprocess.run(['pkg-config', option, *packages], env=ENV, capture_output=True, text=True)
+    except FileNotFoundError:
+        sys.exit('Missing: pkg-config. Install dependencies first: ' + DEPENDENCIES)
+    if result.returncode != 0:
+        detail = result.stderr.strip()
+        sys.exit('Missing development files for ' + ', '.join(packages) +
+                 (' (' + detail + ')' if detail else '') +
+                 '. Install dependencies first: ' + DEPENDENCIES)
+    return shlex.split(result.stdout)
+
+def build_flags():
+    """Return (compile flags, link flags); exits clearly if headers are missing."""
+    return pkg_config('--cflags', COMPILE_PACKAGES), [*pkg_config('--libs', LINK_PACKAGES), '-ldl']
+
 def build(output):
-    flags = shlex.split(run(['pkg-config', '--cflags', '--libs', 'gio-unix-2.0', 'libpipewire-0.3'], capture_output=True, text=True).stdout)
-    run(['cc', '-Wall', '-Wextra', '-Werror', '-O2', '-fPIC', '-shared',
-         str(SOURCE / 'portal-monitor.c'), str(SOURCE / 'physical-resolution.c'), '-o', str(output), *flags, '-ldl'])
+    cflags, libs = build_flags()
+    run(['cc', '-Wall', '-Wextra', '-Werror', '-O2', '-fPIC', '-shared', *cflags,
+         str(SOURCE / 'portal-monitor.c'), str(SOURCE / 'physical-resolution.c'), '-o', str(output), *libs])
 
 def verify_requirements():
     if os.geteuid() == 0:
@@ -66,7 +88,8 @@ def verify_requirements():
         sys.exit('Run from the existing KDE Plasma Wayland desktop session.')
     missing = [name for name in ('cc', 'pkg-config', 'systemctl', 'busctl') if not shutil.which(name)]
     if missing:
-        sys.exit('Missing: ' + ', '.join(missing) + '. Install dependencies first: sudo pacman -S --needed base-devel glib2 python pkgconf pipewire')
+        sys.exit('Missing: ' + ', '.join(missing) + '. Install dependencies first: ' + DEPENDENCIES)
+    build_flags()
     if not Path('/opt/google/chrome-remote-desktop/chrome-remote-desktop-host').exists():
         sys.exit('Install the chrome-remote-desktop host package first. Google binaries are not bundled.')
     result = run(['busctl', '--user', 'get-property', 'org.freedesktop.portal.Desktop',

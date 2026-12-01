@@ -67,6 +67,55 @@ class InstallerTests(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError): installer.install(self.args)
             stop.assert_not_called(); ctl.assert_not_called()
 
+    @staticmethod
+    def fake_pkg_config(missing=()):
+        def fake(args, **kwargs):
+            if args[0] != 'pkg-config':
+                raise AssertionError('unexpected command: %r' % (args,))
+            packages = args[2:]
+            absent = [name for name in packages if name in missing]
+            if absent:
+                return subprocess.CompletedProcess(args, 1, '', 'Package %s was not found' % absent[0])
+            if args[1] == '--cflags':
+                output = ' '.join('-I/test/include/' + name for name in packages)
+            else:
+                output = ' '.join('-l' + name.split('-')[0] for name in packages)
+            return subprocess.CompletedProcess(args, 0, output + '\n', '')
+        return fake
+
+    def test_pipewire_headers_are_compiled_but_not_linked(self):
+        with patch.object(installer.subprocess, 'run', side_effect=self.fake_pkg_config()) as pkg, \
+             patch.object(installer, 'run') as compiler:
+            installer.build(Path(self.temp.name) / 'portal-monitor.so')
+        queries = [call.args[0] for call in pkg.call_args_list]
+        self.assertIn(['pkg-config', '--cflags', 'gio-unix-2.0', 'libpipewire-0.3'], queries)
+        self.assertIn(['pkg-config', '--libs', 'gio-unix-2.0'], queries)
+        self.assertFalse(any('--libs' in query and 'libpipewire-0.3' in query for query in queries))
+        command = compiler.call_args.args[0]
+        self.assertIn('-I/test/include/libpipewire-0.3', command)
+        self.assertIn('-I/test/include/gio-unix-2.0', command)
+        self.assertIn('-lgio', command)
+        self.assertIn('-ldl', command)
+        self.assertFalse(any(flag.startswith('-l') and 'pipewire' in flag for flag in command))
+
+    def test_missing_development_files_exit_clearly_before_services(self):
+        self.registration()
+        with patch.object(installer, 'verify_requirements'), \
+             patch.object(installer.subprocess, 'run', side_effect=self.fake_pkg_config({'libpipewire-0.3'})), \
+             patch.object(installer, 'run') as compiler, \
+             patch.object(installer, 'stop_previous_system_host') as stop, patch.object(installer, 'userctl') as ctl:
+            with self.assertRaises(SystemExit) as raised: installer.install(self.args)
+            message = str(raised.exception.code)
+            self.assertIn('libpipewire-0.3', message)
+            self.assertIn('pacman', message)
+            compiler.assert_not_called(); stop.assert_not_called(); ctl.assert_not_called()
+        self.assertFalse((installer.CONFIG / 'systemd/user' / installer.UNIT).exists())
+
+    def test_missing_pkg_config_exits_clearly(self):
+        with patch.object(installer.subprocess, 'run', side_effect=FileNotFoundError('pkg-config')):
+            with self.assertRaises(SystemExit) as raised: installer.build_flags()
+        self.assertIn('pkg-config', str(raised.exception.code))
+
     def test_uninstall_preserves_registration_and_private_state(self):
         self.registration()
         installer.STATE.mkdir(parents=True)
